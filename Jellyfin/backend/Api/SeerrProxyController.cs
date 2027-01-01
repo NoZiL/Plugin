@@ -35,6 +35,7 @@ public class SeerrProxyController : ControllerBase
     private readonly TmdbRatingService _ratings;
     private readonly MoonfinSettingsService _settings;
     private readonly ILibraryManager _libraryManager;
+    private readonly CalendarTextService _calendarText;
 
     public SeerrProxyController(
         SeerrSessionService sessionService,
@@ -42,7 +43,8 @@ public class SeerrProxyController : ControllerBase
         ServerRatingLimitService ratingLimits,
         TmdbRatingService ratings,
         MoonfinSettingsService settings,
-        ILibraryManager libraryManager)
+        ILibraryManager libraryManager,
+        CalendarTextService calendarText)
     {
         _sessionService = sessionService;
         _provisioning = provisioning;
@@ -50,6 +52,7 @@ public class SeerrProxyController : ControllerBase
         _ratings = ratings;
         _settings = settings;
         _libraryManager = libraryManager;
+        _calendarText = calendarText;
     }
 
     /// <summary>
@@ -495,6 +498,7 @@ public class SeerrProxyController : ControllerBase
             body = ArrCalendarAnnotator.Annotate(body, service == "sonarr", new JellyfinCalendarLibrary(_libraryManager, user));
             // Folded only after the annotation dropped the copies this user can't see.
             body = ArrCalendarMerge.Dedupe(body, service == "sonarr");
+            body = await _calendarText.LocalizeAsync(body, service == "sonarr", Request.Query["language"].ToString());
         }
 
         Response.StatusCode = result.StatusCode;
