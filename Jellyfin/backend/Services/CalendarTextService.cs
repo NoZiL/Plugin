@@ -220,7 +220,7 @@ internal static partial class CalendarText
 
         // A series is looked up once, however many of its episodes are listed.
         var titles = new Dictionary<CalendarTitle, Task<MetadataTranslation?>>();
-        var pending = new List<(JsonObject Target, bool WithOverview, Task<MetadataTranslation?> Text)>();
+        var pending = new List<(JsonObject Target, Task<MetadataTranslation?> Text)>();
         foreach (var element in array.OfType<JsonObject>())
         {
             var source = isSonarr ? element["series"] as JsonObject : element;
@@ -235,18 +235,18 @@ internal static partial class CalendarText
                 titles[title] = text = titleText(title);
             }
 
-            pending.Add((source, !isSonarr, text));
+            pending.Add((source, text));
             if (isSonarr && Number(element["seasonNumber"]) is { } season && Number(element["episodeNumber"]) is { } number)
             {
                 var episode = new CalendarEpisode(title, Text(element["moonfinEpisodeId"]), Text(element["title"]), season, number);
-                pending.Add((element, true, episodeText(episode)));
+                pending.Add((element, episodeText(episode)));
             }
         }
 
         var all = Task.WhenAll(pending.Select(p => p.Text));
         await Task.WhenAny(all, Task.Delay(maxWait)).ConfigureAwait(false);
 
-        foreach (var (target, withOverview, text) in pending)
+        foreach (var (target, text) in pending)
         {
             if (!text.IsCompletedSuccessfully || text.Result is not { } found)
             {
@@ -258,7 +258,7 @@ internal static partial class CalendarText
                 target["title"] = found.Name;
             }
 
-            if (withOverview && found.Overview != null)
+            if (found.Overview != null)
             {
                 target["overview"] = found.Overview;
             }

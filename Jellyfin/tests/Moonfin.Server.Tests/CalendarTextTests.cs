@@ -46,7 +46,7 @@ public sealed class CalendarTextTests
             title =>
             {
                 asked.Add(title);
-                return Found("Harry Potter (fr)", "unused");
+                return Found("Harry Potter (fr)", "Résumé de la série");
             },
             episode => episode.Number == 2 ? Found("Le Choixpeau magique", "Après une visite") : None());
 
@@ -56,6 +56,7 @@ public sealed class CalendarTextTests
         Assert.Equal("Après une visite", Str(answer[0]!["overview"]));
         Assert.Equal("TBA", Str(answer[1]!["title"]));
         Assert.All(answer, e => Assert.Equal("Harry Potter (fr)", Str(e!["series"]!["title"])));
+        Assert.All(answer, e => Assert.Equal("Résumé de la série", Str(e!["series"]!["overview"])));
     }
 
     [Fact]
