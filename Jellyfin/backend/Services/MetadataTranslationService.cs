@@ -31,6 +31,9 @@ public sealed class MetadataTranslationService
 
     // A provider that failed (rate limit, timeout, outage) is asked again after this.
     private static readonly TimeSpan FailedTtl = TimeSpan.FromMinutes(10);
+
+    // What isn't on the server yet often gets its translation shortly before or after it airs.
+    private static readonly TimeSpan MissingTtl = TimeSpan.FromHours(6);
     private const int MaxCacheEntries = 50_000;
 
     // Lookups waiting for a provider slot. Past this, new items are left untranslated (and not
@@ -75,6 +78,11 @@ public sealed class MetadataTranslationService
         // the key. A metadata refresh changes DateLastRefreshed, which starts a new cache entry.
         var effectiveCountry = string.IsNullOrEmpty(country) ? item.GetPreferredMetadataCountryCode() : country;
         var key = $"{item.Id:N}:{language}:{effectiveCountry}:{item.DateLastRefreshed.Ticks}";
+        return await CachedAsync(key, CacheTtl, () => FetchTextAsync(item, language, country)).WaitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<MetadataTranslation?> CachedAsync(string key, TimeSpan ttl, Func<Task<(MetadataTranslation? Value, bool Failed)>> fetch)
+    {
         if (_texts.TryGetValue(key, out var cached) && DateTimeOffset.UtcNow < cached.Expires)
         {
             return cached.Value;
@@ -88,18 +96,18 @@ public sealed class MetadataTranslationService
         // The lookup runs once per key whoever asks, and keeps going if every caller gives up, so
         // its answer is still remembered for the next screen. It removes its own entry when done.
         Lazy<Task<MetadataTranslation?>>? lookup = null;
-        lookup = new Lazy<Task<MetadataTranslation?>>(() => LookUpAsync(key, lookup!, item, language, country));
+        lookup = new Lazy<Task<MetadataTranslation?>>(() => LookUpAsync(key, lookup!, ttl, fetch));
         var pending = _pendingTexts.GetOrAdd(key, lookup);
-        return await pending.Value.WaitAsync(cancellationToken).ConfigureAwait(false);
+        return await pending.Value.ConfigureAwait(false);
     }
 
     private async Task<MetadataTranslation?> LookUpAsync(
-        string key, Lazy<Task<MetadataTranslation?>> self, BaseItem item, string language, string? country)
+        string key, Lazy<Task<MetadataTranslation?>> self, TimeSpan ttl, Func<Task<(MetadataTranslation? Value, bool Failed)>> fetch)
     {
         try
         {
-            var (value, failed) = await FetchTextAsync(item, language, country).ConfigureAwait(false);
-            Remember(_texts, key, (value, DateTimeOffset.UtcNow + (failed ? FailedTtl : CacheTtl)));
+            var (value, failed) = await fetch().ConfigureAwait(false);
+            Remember(_texts, key, (value, DateTimeOffset.UtcNow + (failed ? FailedTtl : ttl)));
             return value;
         }
         finally
@@ -137,6 +145,56 @@ public sealed class MetadataTranslationService
             return (null, false);
         }
 
+        return await AskProvidersAsync(
+            providers, info, item, language, country, item.GetPreferredMetadataLanguage(), item.GetPreferredMetadataCountryCode()).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The title and overview the library's providers have for something the server has no item for,
+    /// such as an episode that hasn't aired. Unlike <see cref="GetTextAsync"/> this asks in the
+    /// library's own language too, as there is no text of the server's to show.
+    /// </summary>
+    /// <param name="key">What is asked for, without the language: the cache key.</param>
+    /// <param name="standIn">A detached item with the title known so far.</param>
+    /// <param name="libraryItem">The library, or an item in it, whose providers are asked.</param>
+    /// <param name="info">The ids to ask with.</param>
+    /// <param name="language">The language to ask for.</param>
+    /// <param name="country">The country, or null for the library's.</param>
+    /// <param name="acceptTitle">False for a title to leave out, so a later provider can give one.</param>
+    public Task<MetadataTranslation?> GetMissingTextAsync<TItem, TInfo>(
+        string key, TItem standIn, BaseItem libraryItem, TInfo info, string language, string? country, Func<string, bool> acceptTitle)
+        where TItem : BaseItem, IHasLookupInfo<TInfo>, new()
+        where TInfo : ItemLookupInfo, new()
+    {
+        var effectiveCountry = string.IsNullOrEmpty(country) ? libraryItem.GetPreferredMetadataCountryCode() : country;
+        return CachedAsync($"missing:{key}:{language}:{effectiveCountry}", MissingTtl, async () =>
+        {
+            var providers = _providerManager.GetMetadataProviders<TItem>(new TItem(), _libraryManager.GetLibraryOptions(libraryItem))
+                .OfType<IRemoteMetadataProvider<TItem, TInfo>>()
+                .ToList();
+            return providers.Count == 0 || !HasProviderIds(info)
+                ? (null, false)
+                : await AskProvidersAsync(providers, info, standIn, language, effectiveCountry, null, null, acceptTitle).ConfigureAwait(false);
+        });
+    }
+
+    /// <summary>
+    /// Asks <paramref name="providers"/> in order for <paramref name="item"/>'s text. They are not
+    /// asked in <paramref name="libraryLanguage"/>, which the server already shows; null when it
+    /// shows nothing.
+    /// </summary>
+    private async Task<(MetadataTranslation? Value, bool Failed)> AskProvidersAsync<TItem, TInfo>(
+        List<IRemoteMetadataProvider<TItem, TInfo>> providers,
+        TInfo info,
+        TItem item,
+        string language,
+        string? country,
+        string? libraryLanguage,
+        string? libraryCountry,
+        Func<string, bool>? acceptTitle = null)
+        where TItem : BaseItem, IHasLookupInfo<TInfo>, new()
+        where TInfo : ItemLookupInfo, new()
+    {
         info.MetadataLanguage = language;
         if (!string.IsNullOrEmpty(country))
         {
@@ -151,8 +209,6 @@ public sealed class MetadataTranslationService
         // the lookup going: most episodes have none, and asking every provider for one would
         // double their calls.
         var wantsTagline = !string.IsNullOrWhiteSpace(item.Tagline);
-        var libraryLanguage = item.GetPreferredMetadataLanguage();
-        var libraryCountry = item.GetPreferredMetadataCountryCode();
 
         await _providerSlots.WaitAsync().ConfigureAwait(false);
         try
@@ -190,7 +246,7 @@ public sealed class MetadataTranslationService
                         }
                     }
 
-                    name ??= found.Name;
+                    name ??= found.Name is { } title && acceptTitle?.Invoke(title) != false ? title : null;
                     overview ??= found.Overview;
                     tagline ??= found.Tagline;
 
